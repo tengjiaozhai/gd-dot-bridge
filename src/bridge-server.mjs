@@ -67,9 +67,11 @@ const EVENT_CATALOG = [
         channel: { type: 'string' },
         instruction: { type: 'string' },
         input_count: { type: 'integer' },
+        expected_output_count: { type: 'integer' },
+        allow_text_only: { type: 'boolean' },
         created_at: { type: 'string' },
       },
-      required: ['task_id', 'task_type', 'channel', 'instruction', 'input_count', 'created_at'],
+      required: ['task_id', 'task_type', 'channel', 'instruction', 'input_count', 'expected_output_count', 'created_at'],
       additionalProperties: false,
     },
   },
@@ -191,14 +193,21 @@ const TOOL_CATALOG = [
   {
     name: 'complete_task',
     description:
-      'Mark a task as completed after all required result images have passed stage_result_image_chunk verification.',
+      'Mark a task as completed after all server-required result images (indices 1..expected_output_count) have passed stage_result_image_chunk verification. Expected output count and allow_text_only are enforced from task creation and cannot be lowered or bypassed here.',
     inputSchema: {
       type: 'object',
       properties: {
         task_id: { type: 'string' },
         summary: { type: 'string' },
-        expected_output_count: { type: 'integer', minimum: 0 },
-        allow_text_only: { type: 'boolean' },
+        expected_output_count: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional legacy field; must not be less than the task server-side expected_output_count.',
+        },
+        allow_text_only: {
+          type: 'boolean',
+          description: 'Optional legacy field; cannot bypass a server-side false policy set at task creation.',
+        },
       },
       required: ['task_id', 'summary'],
       additionalProperties: false,
@@ -356,6 +365,11 @@ function publicTask(task) {
     retryable: task.retryable ?? null,
     input_count: task.inputs.length,
     inputs: task.inputs.map(publicInputMeta),
+    expected_output_count:
+      Number.isInteger(task.expected_output_count)
+        ? task.expected_output_count
+        : (task.allow_text_only === true ? 0 : task.inputs.length),
+    allow_text_only: task.allow_text_only === true,
     output_count: task.outputs.length,
     outputs: task.outputs.map(publicOutputMeta),
     progress: task.progress ?? [],
@@ -466,6 +480,11 @@ export function createBridgeServer({
         channel: task.channel,
         instruction: task.instruction,
         input_count: task.inputs.length,
+        expected_output_count:
+          Number.isInteger(task.expected_output_count)
+            ? task.expected_output_count
+            : (task.allow_text_only === true ? 0 : task.inputs.length),
+        allow_text_only: task.allow_text_only === true,
         created_at: task.created_at,
       },
     };
@@ -952,11 +971,29 @@ export function createBridgeServer({
             task: publicTask(task),
           });
         }
-        const allowTextOnly = args.allow_text_only === true;
-        const expectedOutputs =
-          args.expected_output_count !== undefined ? args.expected_output_count : null;
-        if (expectedOutputs !== null && (!Number.isInteger(expectedOutputs) || expectedOutputs < 0)) {
-          throw new BridgeError('INVALID_INPUT', 'expected_output_count must be an integer >= 0');
+        const taskAllowTextOnly = task.allow_text_only === true;
+        const taskExpectedOutputs = Number.isInteger(task.expected_output_count)
+          ? task.expected_output_count
+          : (taskAllowTextOnly ? 0 : task.inputs.length);
+
+        if (args.allow_text_only === true && !taskAllowTextOnly) {
+          throw new BridgeError(
+            'OUTPUT_POLICY_OVERRIDE_DENIED',
+            'allow_text_only cannot be enabled at complete_task; it must be set when creating the task.',
+            409,
+          );
+        }
+        if (args.expected_output_count !== undefined) {
+          if (!Number.isInteger(args.expected_output_count) || args.expected_output_count < 0) {
+            throw new BridgeError('INVALID_INPUT', 'expected_output_count must be an integer >= 0');
+          }
+          if (args.expected_output_count < taskExpectedOutputs) {
+            throw new BridgeError(
+              'OUTPUT_POLICY_OVERRIDE_DENIED',
+              `expected_output_count (${args.expected_output_count}) cannot be less than task requirement (${taskExpectedOutputs}).`,
+              409,
+            );
+          }
         }
         for (const out of task.outputs) {
           if (!existsSync(out.path)) {
@@ -968,19 +1005,26 @@ export function createBridgeServer({
           }
         }
         const outputCount = task.outputs.length;
-        if (expectedOutputs !== null && outputCount < expectedOutputs) {
+        if (outputCount < taskExpectedOutputs) {
           throw new BridgeError(
             'OUTPUTS_INCOMPLETE',
-            `Expected at least ${expectedOutputs} verified output image(s), got ${outputCount}`,
+            `Expected ${taskExpectedOutputs} verified output image(s), got ${outputCount}`,
             409,
           );
         }
-        if (expectedOutputs === null && task.inputs.length > 0 && !allowTextOnly && outputCount < 1) {
-          throw new BridgeError(
-            'OUTPUTS_REQUIRED',
-            'Task has input images; upload at least 1 verified result image via stage_result_image_chunk before complete_task (or pass allow_text_only=true).',
-            409,
-          );
+        if (taskExpectedOutputs > 0) {
+          const present = new Set(task.outputs.map((o) => o.image_index));
+          const missing = [];
+          for (let i = 1; i <= taskExpectedOutputs; i += 1) {
+            if (!present.has(i)) missing.push(i);
+          }
+          if (missing.length > 0) {
+            throw new BridgeError(
+              'OUTPUT_INDEX_MISSING',
+              `Missing required output image_index value(s): ${missing.join(', ')}`,
+              409,
+            );
+          }
         }
         task.status = 'completed';
         task.completed_at = new Date().toISOString();
@@ -1149,6 +1193,25 @@ export function createBridgeServer({
     if (imagePaths.some((p) => typeof p !== 'string' || !p.trim())) {
       throw new BridgeError('INVALID_INPUT', 'image_paths must be an array of file paths');
     }
+    if (body?.allow_text_only !== undefined && typeof body.allow_text_only !== 'boolean') {
+      throw new BridgeError('INVALID_INPUT', 'allow_text_only must be a boolean');
+    }
+    const allowTextOnly = body?.allow_text_only === true;
+    let expectedOutputCount;
+    if (body?.expected_output_count !== undefined && body?.expected_output_count !== null) {
+      if (!Number.isInteger(body.expected_output_count) || body.expected_output_count < 0) {
+        throw new BridgeError('INVALID_INPUT', 'expected_output_count must be an integer >= 0');
+      }
+      if (!allowTextOnly && imagePaths.length > 0 && body.expected_output_count === 0) {
+        throw new BridgeError(
+          'INVALID_INPUT',
+          'expected_output_count cannot be 0 for image tasks unless allow_text_only=true',
+        );
+      }
+      expectedOutputCount = body.expected_output_count;
+    } else {
+      expectedOutputCount = allowTextOnly ? 0 : imagePaths.length;
+    }
 
     if (idempotencyKey) {
       const existing = Object.values(store.state.tasks).find(
@@ -1206,6 +1269,8 @@ export function createBridgeServer({
       fail_reason: null,
       retryable: null,
       inputs,
+      expected_output_count: expectedOutputCount,
+      allow_text_only: allowTextOnly,
       outputs: [],
       progress: [],
     };

@@ -47,6 +47,15 @@ const TOOLS = [
         task_type: { type: 'string', description: 'Defaults to image_edit.' },
         channel: { type: 'string', description: 'Defaults to default.' },
         idempotency_key: { type: 'string', description: 'Optional deduplication key.' },
+        expected_output_count: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Required number of verified output images (defaults to image_paths.length unless allow_text_only=true).',
+        },
+        allow_text_only: {
+          type: 'boolean',
+          description: 'Set true only when the task is allowed to complete with zero output images.',
+        },
         metadata: { type: 'object', description: 'Optional caller metadata.' },
       },
       required: ['instruction'],

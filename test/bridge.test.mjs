@@ -289,6 +289,8 @@ async function main() {
     assert.equal(create1.status, 200);
     assert.equal(create1.body.delivered_count, 1);
     assert.equal(create1.body.task.input_count, 2);
+    assert.equal(create1.body.task.expected_output_count, 2);
+    assert.equal(create1.body.task.allow_text_only, false);
     const taskId = create1.body.task.task_id;
 
     const createDup = await apiJson(baseUrl, 'POST', '/api/tasks', {
@@ -304,6 +306,8 @@ async function main() {
     assert.equal(receivedEvents.length, 1);
     assert.equal(receivedEvents[0].data.task_id, taskId);
     assert.equal(receivedEvents[0].data.input_count, 2);
+    assert.equal(receivedEvents[0].data.expected_output_count, 2);
+    assert.equal(receivedEvents[0].data.allow_text_only, false);
 
     // Test 5: claim_task防重, get_task_image, get_task_image_chunk lossless restore
     const c1 = await mcpRpc(
@@ -463,6 +467,86 @@ async function main() {
     assert.equal(finalRes.output.width, 240);
     assert.equal(finalRes.output.height, 200);
 
+    // Test 7b: 2-input task MUST NOT complete with only 1 output, nor allow caller overrides, nor accept index gap [1, 3]
+    const premature1 = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      { name: 'complete_task', arguments: { task_id: taskId, summary: 'only 1 done' } },
+      { token: mcpToken },
+    );
+    assert.equal(premature1.body.result.isError, true);
+    assert.equal(premature1.body.result.structuredContent.code, 'OUTPUTS_INCOMPLETE');
+
+    const bypassTextOnly = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      { name: 'complete_task', arguments: { task_id: taskId, summary: 'try bypass', allow_text_only: true } },
+      { token: mcpToken },
+    );
+    assert.equal(bypassTextOnly.body.result.isError, true);
+    assert.equal(bypassTextOnly.body.result.structuredContent.code, 'OUTPUT_POLICY_OVERRIDE_DENIED');
+
+    const lowerExpected = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      { name: 'complete_task', arguments: { task_id: taskId, summary: 'try lower', expected_output_count: 1 } },
+      { token: mcpToken },
+    );
+    assert.equal(lowerExpected.body.result.isError, true);
+    assert.equal(lowerExpected.body.result.structuredContent.code, 'OUTPUT_POLICY_OVERRIDE_DENIED');
+
+    // Upload image_index 3 (gap at index 2) -> must fail with OUTPUT_INDEX_MISSING
+    const gapUpload = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      {
+        name: 'stage_result_image_chunk',
+        arguments: {
+          task_id: taskId,
+          image_index: 3,
+          transfer_id: 'xfer_good_3',
+          chunk_index: 0,
+          total_chunks: 1,
+          total_bytes: img2.length,
+          sha256: sha256Hex(img2),
+          mime_type: 'image/png',
+          data_base64: img2.toString('base64'),
+        },
+      },
+      { token: mcpToken },
+    );
+    assert.equal(gapUpload.body.result.structuredContent.finalized, true);
+    const gapComplete = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      { name: 'complete_task', arguments: { task_id: taskId, summary: 'gap 1 and 3' } },
+      { token: mcpToken },
+    );
+    assert.equal(gapComplete.body.result.isError, true);
+    assert.equal(gapComplete.body.result.structuredContent.code, 'OUTPUT_INDEX_MISSING');
+
+    // Upload missing image_index 2 -> now indices [1,2,3] satisfy 1..2 and complete succeeds
+    const upload2 = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      {
+        name: 'stage_result_image_chunk',
+        arguments: {
+          task_id: taskId,
+          image_index: 2,
+          transfer_id: 'xfer_good_2',
+          chunk_index: 0,
+          total_chunks: 1,
+          total_bytes: img2.length,
+          sha256: sha256Hex(img2),
+          mime_type: 'image/png',
+          data_base64: img2.toString('base64'),
+        },
+      },
+      { token: mcpToken },
+    );
+    assert.equal(upload2.body.result.structuredContent.finalized, true);
+
     // Complete task
     const comp = await mcpRpc(
       baseUrl,
@@ -471,6 +555,73 @@ async function main() {
       { token: mcpToken },
     );
     assert.equal(comp.body.result.structuredContent.task.status, 'completed');
+
+    // Test 7c: explicit expected_output_count=1 and allow_text_only=true at task creation
+    const explicit1 = await apiJson(baseUrl, 'POST', '/api/tasks', {
+      token: apiToken,
+      body: {
+        instruction: 'Combine two images into one collage',
+        image_paths: [smallPngPath, img2Path],
+        expected_output_count: 1,
+      },
+    });
+    assert.equal(explicit1.body.task.expected_output_count, 1);
+    const exp1Id = explicit1.body.task.task_id;
+    const exp1Up = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      {
+        name: 'stage_result_image_chunk',
+        arguments: {
+          task_id: exp1Id,
+          image_index: 1,
+          transfer_id: 'xfer_exp1_1',
+          chunk_index: 0,
+          total_chunks: 1,
+          total_bytes: smallPng.length,
+          sha256: sha256Hex(smallPng),
+          mime_type: 'image/png',
+          data_base64: smallPng.toString('base64'),
+        },
+      },
+      { token: mcpToken },
+    );
+    assert.equal(exp1Up.body.result.structuredContent.finalized, true);
+    const exp1Done = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      { name: 'complete_task', arguments: { task_id: exp1Id, summary: 'collage ready' } },
+      { token: mcpToken },
+    );
+    assert.equal(exp1Done.body.result.structuredContent.task.status, 'completed');
+
+    const textOnlyTask = await apiJson(baseUrl, 'POST', '/api/tasks', {
+      token: apiToken,
+      body: {
+        instruction: 'Describe image only',
+        image_paths: [smallPngPath],
+        allow_text_only: true,
+      },
+    });
+    assert.equal(textOnlyTask.body.task.expected_output_count, 0);
+    assert.equal(textOnlyTask.body.task.allow_text_only, true);
+    const textDone = await mcpRpc(
+      baseUrl,
+      'tools/call',
+      { name: 'complete_task', arguments: { task_id: textOnlyTask.body.task.task_id, summary: 'text analysis' } },
+      { token: mcpToken },
+    );
+    assert.equal(textDone.body.result.structuredContent.task.status, 'completed');
+
+    const badZero = await apiJson(baseUrl, 'POST', '/api/tasks', {
+      token: apiToken,
+      body: {
+        instruction: 'Invalid zero expected without allow_text_only',
+        image_paths: [smallPngPath],
+        expected_output_count: 0,
+      },
+    });
+    assert.equal(badZero.status, 400);
 
     // Test 8: restart persistence
     await bridge.close();
@@ -511,7 +662,7 @@ async function main() {
       name: 'dot_export_outputs',
       arguments: { task_id: taskId, dest_dir: exportDir },
     });
-    assert.equal(sExport.result.structuredContent.count, 1);
+    assert.equal(sExport.result.structuredContent.count, 3);
     const exportedPath = sExport.result.structuredContent.files[0].path;
     assert.equal(sha256Hex(readFileSync(exportedPath)), resultSha);
 

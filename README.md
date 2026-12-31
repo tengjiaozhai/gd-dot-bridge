@@ -35,7 +35,7 @@ ChatGPT Plus · Dot「你只管许愿」 (MCP Events: task.created)
   5. `get_task_image_chunk(task_id, image_index?, chunk_index)`：按 96 KiB 无损读取原图原始字节 Base64
   6. `report_task_progress(task_id, stage, note)`：记录阶段进度
   7. `stage_result_image_chunk(task_id, image_index, transfer_id, chunk_index, total_chunks, total_bytes, sha256, mime_type, data_base64)`：支持乱序与幂等重传，单块解码上限 128 KiB（推荐 ≤90 KiB）、单图上限 8 MiB、最多 100 块；收齐自动拼装校验魔数/`total_bytes`/SHA-256
-  8. `complete_task(task_id, summary, expected_output_count?, allow_text_only?)`：有原图且未放开 `allow_text_only` 时强制要求 ≥1 张已验真成品图
+  8. `complete_task(task_id, summary)`：由服务端在创建任务时持久化 `expected_output_count`（默认等于原图张数）与 `allow_text_only`（默认 `false`），强制校验数量达标且索引覆盖 `1..expected_output_count`，Dot 无法通过入参降低预期或绕过
   9. `fail_task(task_id, reason, retryable?)`：失败回执
 
 ### 暴露给 `GD-商品运营`（`src/gd-mcp-stdio.mjs`）
