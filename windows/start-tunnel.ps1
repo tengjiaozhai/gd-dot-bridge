@@ -1,6 +1,9 @@
+param([switch]$LogToFile)
+
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $EnvFile = Join-Path $Root '.env'
+$DataDir = Join-Path $Root 'data'
 
 if (-not (Test-Path $EnvFile)) {
   throw ".env not found at $EnvFile"
@@ -41,5 +44,16 @@ if ($env:MCP_LOOPBACK_TOKEN) {
   $env:GD_TUNNEL_AUTH = "Bearer $($env:MCP_LOOPBACK_TOKEN)"
 }
 
-Write-Host "Starting tunnel-client-runtime for $($env:CONTROL_PLANE_TUNNEL_ID) -> $($env:MCP_SERVER_URL)"
-& $Bin run
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+
+if ($LogToFile) {
+  $LogFile = Join-Path $DataDir 'tunnel.log'
+  "$(Get-Date -Format o) [start-tunnel] Starting tunnel-client-runtime for $($env:CONTROL_PLANE_TUNNEL_ID) -> $($env:MCP_SERVER_URL)" | Out-File -FilePath $LogFile -Append -Encoding utf8
+  $ErrorActionPreference = 'Continue'
+  & $Bin run *>> $LogFile
+  exit $LASTEXITCODE
+} else {
+  Write-Host "Starting tunnel-client-runtime for $($env:CONTROL_PLANE_TUNNEL_ID) -> $($env:MCP_SERVER_URL)"
+  & $Bin run
+  exit $LASTEXITCODE
+}
