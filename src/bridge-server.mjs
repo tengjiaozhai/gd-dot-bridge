@@ -27,6 +27,7 @@ import {
   createStore,
 } from './store.mjs';
 import {
+  DEFAULT_RETRY_DELAYS_MS,
   WebhookRpcError,
   computeSubId,
   decodeSecret,
@@ -38,6 +39,7 @@ import {
 const EVENT_NAME = 'task.created';
 const DAY_MS = 86_400_000;
 const MAX_TTL_MS = 7 * DAY_MS;
+const DEFAULT_STUCK_CLAIMED_MS = 15 * 60 * 1000;
 const MAX_MCP_BODY_BYTES = 512 * 1024;
 const MAX_API_BODY_BYTES = 256 * 1024;
 const INPUT_CHUNK_BYTES = 96 * 1024;
@@ -411,13 +413,20 @@ export function createBridgeServer({
   allowLocalWebhook = false,
   mcpLoopbackToken = '',
   apiToken = '',
+  webhookRetryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+  stuckClaimedMs = DEFAULT_STUCK_CLAIMED_MS,
 } = {}) {
   const store = createStore(dataDir);
   store.cleanupExpiredStaging();
 
   function getStats(nowMs = Date.now()) {
     const subs = Object.values(store.state.subscriptions);
-    const activeSubscriptions = subs.filter((s) => s.expiresAt > nowMs).length;
+    const activeSubs = subs.filter((s) => s.expiresAt > nowMs);
+    const activeSubscriptions = activeSubs.length;
+    const soonestExpiryHours =
+      activeSubs.length > 0
+        ? Math.round(((Math.min(...activeSubs.map((s) => s.expiresAt)) - nowMs) / 3_600_000) * 10) / 10
+        : null;
     const tasks = Object.values(store.state.tasks);
     const counts = {
       pending: 0,
@@ -426,15 +435,31 @@ export function createBridgeServer({
       failed: 0,
       cancelled: 0,
     };
+    let stuckClaimedTasks = 0;
     for (const t of tasks) {
       if (counts[t.status] !== undefined) counts[t.status] += 1;
+      if (t.status === 'claimed') {
+        const lastProgAt =
+          Array.isArray(t.progress) && t.progress.length > 0
+            ? Date.parse(t.progress[t.progress.length - 1].at || '')
+            : NaN;
+        const claimedAt = Date.parse(t.claimed_at || t.created_at || '');
+        const lastTs = Number.isFinite(lastProgAt) ? Math.max(claimedAt || 0, lastProgAt) : claimedAt;
+        if (Number.isFinite(lastTs) && nowMs - lastTs >= stuckClaimedMs) {
+          stuckClaimedTasks += 1;
+        }
+      }
     }
+    const expLabel = soonestExpiryHours === null ? 'none' : `${soonestExpiryHours}h`;
     return {
       active_subscriptions: activeSubscriptions,
+      soonest_subscription_expiry_hours: soonestExpiryHours,
+      stuck_claimed_tasks: stuckClaimedTasks,
       total_tasks: tasks.length,
       counts,
       staging_transfers: Object.keys(store.state.staging).length,
       deliveries: store.state.deliveries.length,
+      morning_summary: `8790 ok | subs=${activeSubscriptions}(exp=${expLabel}) | pending=${counts.pending} | stuck_claimed=${stuckClaimedTasks}`,
     };
   }
 
@@ -493,7 +518,9 @@ export function createBridgeServer({
     );
     const deliveries = [];
     for (const sub of targets) {
-      const rec = await deliverEvent(sub, eventPayload, logEvent);
+      const rec = await deliverEvent(sub, eventPayload, logEvent, {
+        retryDelaysMs: webhookRetryDelaysMs,
+      });
       store.state.deliveries.push(rec);
       deliveries.push(rec);
     }
@@ -524,7 +551,7 @@ export function createBridgeServer({
     const url = validateWebhookUrl(delivery.url, allowLocalWebhook);
     const secretBytes = decodeSecret(delivery.secret);
 
-    let ttlMs = DAY_MS;
+    let ttlMs = MAX_TTL_MS;
     if (params.ttlMs !== undefined && params.ttlMs !== null) {
       if (!Number.isSafeInteger(params.ttlMs) || params.ttlMs <= 0) {
         throw new WebhookRpcError(-32602, 'ttlMs must be a positive integer or null', {
@@ -1279,13 +1306,26 @@ export function createBridgeServer({
     logEvent('task_created', { task_id: taskId, channel, inputs: inputs.length });
 
     const { eventId, deliveries } = await dispatchTaskCreated(task);
-    sendJson(res, 200, {
+    const warnings = [];
+    if (deliveries.length === 0) {
+      warnings.push('NO_ACTIVE_SUBSCRIPTION');
+    } else if (deliveries.some((d) => !d.ok)) {
+      warnings.push('WEBHOOK_DELIVERY_FAILED');
+    }
+    const payload = {
       ok: true,
       event_id: eventId,
+      active_subscriptions: getStats().active_subscriptions,
       delivered_count: deliveries.length,
       deliveries,
+      warnings,
       task: publicTask(task),
-    });
+    };
+    if (deliveries.length === 0) {
+      payload.subscription_warning =
+        'No active task.created subscription for this channel; ask Dot to re-subscribe before waiting.';
+    }
+    sendJson(res, 200, payload);
   }
 
   async function handleExportOutputs(req, res, taskId) {

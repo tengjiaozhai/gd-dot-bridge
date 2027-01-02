@@ -9,8 +9,14 @@ function Register-BridgeTask {
     [switch]$WithLogonTrigger
   )
   $psExe = (Get-Command powershell.exe -ErrorAction Stop).Source
-  $argStr = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -LogToFile"
-  $action = New-ScheduledTaskAction -Execute $psExe -Argument $argStr -WorkingDirectory $Root
+  $conhostExe = Join-Path $env:WINDIR 'System32\conhost.exe'
+  $psArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -LogToFile"
+  if (Test-Path $conhostExe) {
+    # Windows 10/11 headless console host prevents a blank Windows Terminal window (and accidental 0xC000013A close)
+    $action = New-ScheduledTaskAction -Execute $conhostExe -Argument "--headless `"$psExe`" $psArgs" -WorkingDirectory $Root
+  } else {
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $psArgs -WorkingDirectory $Root
+  }
   $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
   $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `

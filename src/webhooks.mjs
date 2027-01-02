@@ -10,6 +10,15 @@ import { BridgeError } from './image-utils.mjs';
 export const SECRET_RE = /^whsec_[A-Za-z0-9+/]+={0,2}$/;
 export const WEBHOOK_TIMEOUT_MS = 10_000;
 export const MAX_RESPONSE_PREVIEW = 512;
+export const DEFAULT_RETRY_DELAYS_MS = [2_000, 6_000, 15_000];
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function isRetryableStatus(status) {
+  return status === 0 || status === 429 || status >= 500;
+}
 
 export class WebhookRpcError extends Error {
   constructor(code, message, data) {
@@ -134,62 +143,97 @@ export async function verifyChallenge(subId, url, secretBytes, logEvent = () => 
   logEvent('webhook_challenge_ok', { subId, status: res.status, ms });
 }
 
-export async function deliverEvent(sub, eventPayload, logEvent = () => {}) {
+export async function deliverEvent(sub, eventPayload, logEvent = () => {}, options = {}) {
   const eventBody = JSON.stringify(eventPayload);
   if (Buffer.byteLength(eventBody) > 256 * 1024) {
     throw new BridgeError('EVENT_TOO_LARGE', 'Event payload exceeds 256 KiB', 500);
   }
-  const start = Date.now();
-  try {
-    const secretBytes = decodeSecret(sub.secret);
-    const headers = signWebhookHeaders(sub.id, secretBytes, eventPayload.eventId, eventBody);
-    const response = await fetch(sub.url, {
-      method: 'POST',
-      headers,
-      body: eventBody,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
-    });
-    const text = (await response.text().catch(() => '')).slice(0, MAX_RESPONSE_PREVIEW);
-    const durationMs = Date.now() - start;
-    const record = {
-      subscription_id: sub.id,
-      event_id: eventPayload.eventId,
-      task_id: eventPayload.data?.task_id ?? null,
-      channel: sub.channel,
-      sent_at: new Date().toISOString(),
-      status: response.status,
-      ok: response.status >= 200 && response.status < 300,
-      duration_ms: durationMs,
-      response_preview: text,
-    };
-    logEvent('webhook_delivery', {
-      subId: sub.id,
-      task_id: record.task_id,
-      status: response.status,
-      ms: durationMs,
-    });
-    return record;
-  } catch (err) {
-    const durationMs = Date.now() - start;
-    const reason = err?.name === 'TimeoutError' ? 'timeout' : String(err?.message || 'network_error');
-    const record = {
-      subscription_id: sub.id,
-      event_id: eventPayload.eventId,
-      task_id: eventPayload.data?.task_id ?? null,
-      channel: sub.channel,
-      sent_at: new Date().toISOString(),
-      status: 0,
-      ok: false,
-      duration_ms: durationMs,
-      response_preview: reason.slice(0, MAX_RESPONSE_PREVIEW),
-    };
-    logEvent('webhook_delivery_error', {
-      subId: sub.id,
-      task_id: record.task_id,
-      reason: err?.name === 'TimeoutError' ? 'timeout' : 'network_error',
-      ms: durationMs,
-    });
-    return record;
+  const retryDelaysMs = Array.isArray(options.retryDelaysMs)
+    ? options.retryDelaysMs
+    : DEFAULT_RETRY_DELAYS_MS;
+  const maxAttempts = retryDelaysMs.length + 1;
+  const secretBytes = decodeSecret(sub.secret);
+  const startAll = Date.now();
+  let lastRecord = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const start = Date.now();
+    try {
+      const headers = signWebhookHeaders(sub.id, secretBytes, eventPayload.eventId, eventBody);
+      const response = await fetch(sub.url, {
+        method: 'POST',
+        headers,
+        body: eventBody,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      });
+      const text = (await response.text().catch(() => '')).slice(0, MAX_RESPONSE_PREVIEW);
+      const ok = response.status >= 200 && response.status < 300;
+      lastRecord = {
+        subscription_id: sub.id,
+        event_id: eventPayload.eventId,
+        task_id: eventPayload.data?.task_id ?? null,
+        channel: sub.channel,
+        sent_at: new Date().toISOString(),
+        status: response.status,
+        ok,
+        attempts: attempt,
+        duration_ms: Date.now() - startAll,
+        response_preview: text,
+      };
+      if (ok || !isRetryableStatus(response.status) || attempt === maxAttempts) {
+        logEvent('webhook_delivery', {
+          subId: sub.id,
+          task_id: lastRecord.task_id,
+          status: response.status,
+          attempts: attempt,
+          ms: Date.now() - start,
+        });
+        return lastRecord;
+      }
+      const delayMs = retryDelaysMs[attempt - 1];
+      logEvent('webhook_delivery_retry', {
+        subId: sub.id,
+        task_id: lastRecord.task_id,
+        status: response.status,
+        attempt,
+        next_delay_ms: delayMs,
+      });
+      if (delayMs > 0) await sleep(delayMs);
+    } catch (err) {
+      const reason = err?.name === 'TimeoutError' ? 'timeout' : String(err?.message || 'network_error');
+      lastRecord = {
+        subscription_id: sub.id,
+        event_id: eventPayload.eventId,
+        task_id: eventPayload.data?.task_id ?? null,
+        channel: sub.channel,
+        sent_at: new Date().toISOString(),
+        status: 0,
+        ok: false,
+        attempts: attempt,
+        duration_ms: Date.now() - startAll,
+        response_preview: reason.slice(0, MAX_RESPONSE_PREVIEW),
+      };
+      if (attempt === maxAttempts) {
+        logEvent('webhook_delivery_error', {
+          subId: sub.id,
+          task_id: lastRecord.task_id,
+          reason: err?.name === 'TimeoutError' ? 'timeout' : 'network_error',
+          attempts: attempt,
+          ms: Date.now() - start,
+        });
+        return lastRecord;
+      }
+      const delayMs = retryDelaysMs[attempt - 1];
+      logEvent('webhook_delivery_retry', {
+        subId: sub.id,
+        task_id: lastRecord.task_id,
+        reason: err?.name === 'TimeoutError' ? 'timeout' : 'network_error',
+        attempt,
+        next_delay_ms: delayMs,
+      });
+      if (delayMs > 0) await sleep(delayMs);
+    }
   }
+  return lastRecord;
 }

@@ -667,6 +667,127 @@ async function main() {
     assert.equal(sha256Hex(readFileSync(exportedPath)), resultSha);
 
     console.log('ALL 9 GD-DOT-BRIDGE TEST SUITES PASSED');
+
+    // Test 10: P0+P1 hardening (7d default TTL, NO_ACTIVE_SUBSCRIPTION warning, webhook retry, stuck_claimed)
+    let retryServer = null;
+    let retryBridge = null;
+    try {
+      let attemptCount = 0;
+      const seenEventIds = [];
+      let responseMode = 'flaky';
+      retryServer = createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          if (body.type === 'verification') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ challenge: body.challenge }));
+            return;
+          }
+          attemptCount += 1;
+          seenEventIds.push(body.eventId);
+          if (responseMode === 'flaky' && attemptCount === 1) {
+            res.writeHead(503);
+            res.end('temporary');
+            return;
+          }
+          if (responseMode === 'flaky' && attemptCount === 2) {
+            res.writeHead(429);
+            res.end('rate limited');
+            return;
+          }
+          if (responseMode === 'bad400') {
+            res.writeHead(400);
+            res.end('bad request');
+            return;
+          }
+          res.writeHead(200);
+          res.end('ok');
+        });
+      });
+      await new Promise((r) => retryServer.listen(0, '127.0.0.1', r));
+      const retryUrl = `http://127.0.0.1:${retryServer.address().port}/hook`;
+      const retryDataDir = join(workDir, 'retry-data');
+      retryBridge = createBridgeServer({
+        port: 0,
+        dataDir: retryDataDir,
+        allowLocalWebhook: true,
+        mcpLoopbackToken: mcpToken,
+        apiToken,
+        webhookRetryDelaysMs: [5, 10, 15],
+        stuckClaimedMs: 20,
+      });
+      const rAddr = await retryBridge.listen();
+      const rBase = `http://127.0.0.1:${rAddr.port}`;
+
+      // 10a: NO_ACTIVE_SUBSCRIPTION warning when submitting with 0 subs
+      const noSub = await apiJson(rBase, 'POST', '/api/tasks', {
+        token: apiToken,
+        body: { instruction: 'No sub test', allow_text_only: true },
+      });
+      assert.equal(noSub.status, 200);
+      assert.equal(noSub.body.delivered_count, 0);
+      assert.ok(noSub.body.warnings.includes('NO_ACTIVE_SUBSCRIPTION'));
+      assert.ok(noSub.body.subscription_warning);
+
+      // 10b: default TTL is 7 days
+      const subRes = await mcpRpc(
+        rBase,
+        'events/subscribe',
+        {
+          name: 'task.created',
+          arguments: { channel: 'default' },
+          delivery: { mode: 'webhook', url: retryUrl, secret },
+        },
+        { token: mcpToken },
+      );
+      const refreshMs = Date.parse(subRes.body.result.refreshBefore) - Date.now();
+      assert.ok(refreshMs > 6.9 * 86_400_000 && refreshMs <= 7.01 * 86_400_000);
+
+      // 10c: retryable 503 -> 429 -> 200 keeps same eventId across 3 attempts
+      const flakyTask = await apiJson(rBase, 'POST', '/api/tasks', {
+        token: apiToken,
+        body: { instruction: 'Flaky webhook test', allow_text_only: true },
+      });
+      assert.equal(flakyTask.status, 200);
+      assert.equal(attemptCount, 3);
+      assert.equal(new Set(seenEventIds).size, 1);
+      assert.equal(flakyTask.body.deliveries[0].ok, true);
+      assert.equal(flakyTask.body.deliveries[0].attempts, 3);
+      assert.equal(flakyTask.body.warnings.length, 0);
+
+      // 10d: non-retryable 400 stops after 1 attempt and emits WEBHOOK_DELIVERY_FAILED
+      attemptCount = 0;
+      responseMode = 'bad400';
+      const bad400Task = await apiJson(rBase, 'POST', '/api/tasks', {
+        token: apiToken,
+        body: { instruction: 'Bad 400 test', allow_text_only: true },
+      });
+      assert.equal(attemptCount, 1);
+      assert.equal(bad400Task.body.deliveries[0].ok, false);
+      assert.equal(bad400Task.body.deliveries[0].attempts, 1);
+      assert.ok(bad400Task.body.warnings.includes('WEBHOOK_DELIVERY_FAILED'));
+
+      // 10e: stuck_claimed_tasks reported on /healthz
+      await mcpRpc(
+        rBase,
+        'tools/call',
+        { name: 'claim_task', arguments: { task_id: bad400Task.body.task.task_id } },
+        { token: mcpToken },
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const hz = await apiJson(rBase, 'GET', '/healthz');
+      assert.equal(hz.body.active_subscriptions, 1);
+      assert.ok(hz.body.soonest_subscription_expiry_hours > 160);
+      assert.equal(hz.body.stuck_claimed_tasks, 1);
+      assert.ok(hz.body.morning_summary.includes('stuck_claimed=1'));
+
+      console.log('TEST SUITE 10 (P0+P1 HARDENING) PASSED');
+    } finally {
+      if (retryBridge) await retryBridge.close().catch(() => {});
+      if (retryServer) await new Promise((r) => retryServer.close(r));
+    }
   } finally {
     if (stdio) stdio.close();
     if (bridge) await bridge.close().catch(() => {});

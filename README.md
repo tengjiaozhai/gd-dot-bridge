@@ -78,8 +78,15 @@ cp .env.example .env && chmod 600 .env
 1. 将本目录（不含 Mac `.env`、`data/`、`bin/`）同步到 Windows `office-pc`；
 2. 下载官方 `tunnel-client-runtime-v0.0.23-windows-amd64.zip` 并校验 SHA-256（`8e3ec48552c29c9c5fe030c6217afbbf0c92550821ff56b06e1aa89157e983ad`），解压至 `bin\tunnel-client-runtime.exe`；
 3. 在 `.env` 填入**新轮换的** Restricted Key（`Tunnels: Read + Use`）及随机 `MCP_LOOPBACK_TOKEN`、`BRIDGE_API_TOKEN`；
-4. 用 `windows\start-bridge.ps1` 和 `windows\start-tunnel.ps1` 启动；
+4. 用 `windows\install-tasks.ps1` 注册计划任务（Windows 10/11 使用 `conhost.exe --headless` 无窗口托管，避免桌面留窗误关触发 `0xC000013A`）；日常晨检用 `windows\morning-check.ps1`（输出一行 `8790` / `8791` / `subs` / `stuck_claimed` 状态）；
 5. 通过 Orca 给 `GD-商品运营` 挂载本地 stdio MCP：
    ```bash
    orca bot tools add --environment office-pc --bot "GD-商品运营" --name gd-dot-bridge "node <windows-path>/src/gd-mcp-stdio.mjs"
    ```
+
+### 可靠性默认项（2027-01-02 加固）
+
+- 订阅默认 TTL：`7 天`（上限同为 7 天），避免 24h 自动失效。
+- 无活跃订阅告警：`POST /api/tasks`（`dot_submit_task`）在 `delivered_count === 0` 时返回 `warnings: ["NO_ACTIVE_SUBSCRIPTION"]` 与 `subscription_warning`。
+- Webhook 自动退避重试：仅对网络错误 / 超时 / `HTTP 429` / `5xx` 按 `2s → 6s → 15s` 自动重试 3 次（保持同一 `eventId` 幂等），`4xx`（除 `429`）不重试。
+- `/healthz` 新增 `soonest_subscription_expiry_hours`、`stuck_claimed_tasks`（默认 `claimed` 超过 15 分钟无进度）与 `morning_summary`。
